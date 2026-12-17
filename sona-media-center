@@ -5983,9 +5983,12 @@ class SiriusXM:
     def __init__(self):
         self.state = sxm_state()
 
-    def call(self, method, path, body=None, bearer=None, query=None, timeout=20):
+    def call(self, method, path, body=None, bearer=None, query=None, timeout=20,
+             most=5_000_000):
         """(status, answer) from the gateway. An answer that isn't JSON is
-        given as text. A SiriusXMError if it can't be reached."""
+        given as text. A SiriusXMError if it can't be reached, or if the
+        answer is longer than most bytes (it would be cut off, and a cut-off
+        answer looks like one this program doesn't understand)."""
         url = f"{SIRIUSXM_API}/{path}"
         if query:
             url += "?" + urllib.parse.urlencode(query)
@@ -6002,7 +6005,11 @@ class SiriusXM:
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                status, raw = r.status, r.read(5_000_000)
+                status, raw = r.status, r.read(most + 1)
+                if len(raw) > most:
+                    raise SiriusXMError("SiriusXM's answer was longer than Sona Media Center "
+                                        "takes, so nothing could be shown. Sona Media Center "
+                                        "needs updating.")
         except urllib.error.HTTPError as e:
             status, raw = e.code, e.read(200_000)
         except (urllib.error.URLError, OSError):
@@ -6118,12 +6125,12 @@ class SiriusXM:
             self.sign_in(*account)
             return self.state["token"]
 
-    def api(self, method, path, body=None, query=None, what="answer"):
+    def api(self, method, path, body=None, query=None, what="answer", most=5_000_000):
         """A call with the session; signed in again once if SiriusXM says
         it has run out."""
         for attempt in (0, 1):
             status, answer = self.call(method, path, body, self.token(fresh=attempt == 1),
-                                       query)
+                                       query, most=most)
             if status in (401, 403) and attempt == 0:
                 continue
             if status >= 300:
@@ -6132,11 +6139,14 @@ class SiriusXM:
         raise self.trouble(401, what)
 
     def channels(self):
+        # The whole list, with every channel's pictures and colours: 6 MB
+        # in December 2026, which went past the 5 MB every other answer may
+        # have, so it was cut off and no channels were shown.
         answer = self.api("GET", "relationship/v1/container/all-channels", query={
             "containerId": SIRIUSXM_CONTAINER, "useCuratedContext": "false",
             "entityType": "curated-grouping", "entityId": SIRIUSXM_PAGE,
             "offset": "0", "size": "1000", "setStyle": "small_list"},
-            what="list the channels")
+            what="list the channels", most=64_000_000)
         found = sxm_channels(answer)
         if not found:
             raise SiriusXMError(SIRIUSXM_CHANGED)
