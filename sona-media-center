@@ -6162,14 +6162,36 @@ class SiriusXM:
             "manifestVariant": "WEB" if kind == "channel-linear" else "FULL",
             "trackResumeSupported": False}, what="play that channel")
         streams = answer.get("streams") if isinstance(answer, dict) else None
-        urls = (streams[0] or {}).get("urls") if streams else None
-        url = next((u.get("url") for u in urls or [] if isinstance(u, dict)
-                    and u.get("isPrimary") and u.get("url")), None) or next(
-            (u.get("url") for u in urls or [] if isinstance(u, dict) and u.get("url")), None)
+        url = sxm_stream_url(streams[0]) if streams else None
         if not url:
             raise SiriusXMError("SiriusXM didn't offer that channel. It may not be in "
                                 "your plan.")
         return str(url)
+
+    def xtra(self, channel, token=None):
+        """The next few tracks of an Xtra channel, as [{"url", "name"}], and
+        the token that asks for the ones after them. An Xtra channel isn't
+        a live stream: SiriusXM hands it out three tracks at a time, each an
+        ordinary playlist that ends, as its web player asks for them."""
+        body = {"id": channel, "type": "channel-xtra", "hlsVersion": "V3", "mtcVersion": "V2",
+                "manifestVariant": "FULL", "trackResumeSupported": False}
+        if token:
+            body["sequenceToken"] = token
+        answer = self.api("POST", "playback/play/v1/tuneSource", body, what="play that channel")
+        tracks = []
+        for stream in (answer.get("streams") if isinstance(answer, dict) else None) or []:
+            url = sxm_stream_url(stream)
+            items = ((((stream or {}).get("metadata") or {}).get("xtra") or {}).get("items")
+                     or [{}])
+            item = items[0] if isinstance(items[0], dict) else {}
+            name = " by ".join(str(x) for x in (item.get("name"), item.get("artistName")) if x)
+            if url:
+                tracks.append({"url": str(url), "name": name,
+                               "id": str((stream or {}).get("id") or url)})
+        if not tracks:
+            raise SiriusXMError("SiriusXM didn't offer that channel. It may not be in "
+                                "your plan.")
+        return tracks, answer.get("sequenceToken")
 
     def key(self, key_id):
         answer = self.api("GET", f"playback/key/v1/{urllib.parse.quote(key_id)}",
@@ -6198,6 +6220,43 @@ class SiriusXM:
             "endTimestamp": (now + timedelta(minutes=1)).strftime(stamp)},
             what="say what is on")
         return sxm_now(answer)
+
+
+def sxm_stream_url(stream):
+    """The address of one of tuneSource's streams: the primary one, else
+    the first."""
+    urls = (stream or {}).get("urls") if isinstance(stream, dict) else None
+    return next((u.get("url") for u in urls or [] if isinstance(u, dict)
+                 and u.get("isPrimary") and u.get("url")), None) or next(
+        (u.get("url") for u in urls or [] if isinstance(u, dict) and u.get("url")), None)
+
+
+# The lines of an Xtra track's playlist that are kept when the tracks are
+# joined into one: everything but the playlist's own heading and its end.
+SXM_TRACK_HEADINGS = ("#EXTM3U", "#EXT-X-VERSION", "#EXT-X-TARGETDURATION",
+                      "#EXT-X-MEDIA-SEQUENCE", "#EXT-X-PLAYLIST-TYPE", "#EXT-X-ALLOW-CACHE",
+                      "#EXT-X-ENDLIST", "#EXT-X-INDEPENDENT-SEGMENTS", "#EXT-X-START")
+
+
+def sxm_joined(tracks, target):
+    """One playlist of Xtra tracks, each [lines] or None (not fetched, or
+    gone wrong; left out), one after another. It has no end, so mpv waits
+    for more and plays them as they are added; it says to start at its
+    beginning, as mpv would otherwise start near the end of a playlist
+    that has none."""
+    out = ["#EXTM3U", "#EXT-X-VERSION:3", f"#EXT-X-TARGETDURATION:{int(target)}",
+           "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-PLAYLIST-TYPE:EVENT",
+           "#EXT-X-START:TIME-OFFSET=0"]
+    first = True
+    for lines in tracks:
+        if not lines:
+            continue
+        if not first:
+            # Each track is a file of its own, with its own key.
+            out.append("#EXT-X-DISCONTINUITY")
+        first = False
+        out.extend(lines)
+    return "\n".join(out) + "\n"
 
 
 def sxm_host_ok(url):
@@ -6230,6 +6289,10 @@ class SiriusXMRelay:
         self.secret = secrets.token_urlsafe(18)
         self.playlist = None       # the playlist of pieces of the channel playing
         self.keys = {}
+        # An Xtra channel playing: its tracks, the token for the next ones,
+        # and the furthest track mpv has asked for.
+        self.xtra_state = None
+        self.xtra_lock = threading.Lock()
         relay = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -6253,6 +6316,9 @@ class SiriusXMRelay:
 
     def tune(self, ident):
         """Ask SiriusXM for the channel; the address mpv is to play."""
+        kind, _, channel = str(ident).partition(":")
+        if kind == "channel-xtra" and channel:
+            return self.tune_xtra(ident, channel)
         url = SiriusXM().tune(ident)
         try:
             text, where = self.fetch(url, 2_000_000)
@@ -6264,7 +6330,92 @@ class SiriusXMRelay:
             raise SiriusXMError(SIRIUSXM_CHANGED)
         self.playlist = sxm_variant(text, where) or where
         self.ident = ident
+        with self.xtra_lock:
+            self.xtra_state = None
         return f"{self.base}/live.m3u8?n={int(time.time())}"
+
+    # ----- Xtra channels: track after track, as one stream -----
+
+    def tune_xtra(self, ident, channel):
+        tracks, token = SiriusXM().xtra(channel)
+        state = {"channel": channel, "token": token, "playing": 0, "fetching": False,
+                 "tracks": [dict(t, lines=None) for t in tracks], "target": 10}
+        with self.xtra_lock:
+            self.xtra_state = state
+            self.playlist = None
+        self.ident = ident
+        # The first track now, so a channel that can't play says so at once.
+        self.xtra_track(state, 0)
+        if not state["tracks"][0]["lines"]:
+            raise SiriusXMError("SiriusXM's stream couldn't be reached. Check the "
+                                "internet connection and try again.")
+        return f"{self.base}/xtra.m3u8?n={int(time.time())}"
+
+    def xtra_track(self, state, i):
+        """Track i's lines, fetched once, every address pointed here (with
+        the track's number, so it is known how far mpv has got)."""
+        track = state["tracks"][i]
+        if track["lines"] is not None:
+            return
+        try:
+            text, where = self.fetch(track["url"], 2_000_000)
+            text = text.decode("utf-8", "replace")
+            if "#EXTM3U" not in text:
+                raise SiriusXMError(SIRIUSXM_CHANGED)
+            media = sxm_variant(text, where)
+            if media:
+                text, where = self.fetch(media, 2_000_000)
+                text = text.decode("utf-8", "replace")
+            m = re.search(r"#EXT-X-TARGETDURATION:(\d+)", text)
+            if m:
+                state["target"] = max(state["target"], int(m.group(1)))
+            body = sxm_rewrite(
+                text, where,
+                lambda u: f"{self.base}/piece?t={i}&u={urllib.parse.quote(u, safe='')}",
+                lambda k: f"{self.base}/key/{k}")
+            track["lines"] = [line for line in body.splitlines()
+                              if line and not line.startswith(SXM_TRACK_HEADINGS)]
+        except (SiriusXMError, urllib.error.URLError, OSError, ValueError):
+            track["lines"] = []     # left out; the channel goes on with the next
+
+    def xtra_playlist(self):
+        state = self.xtra_state
+        if state is None:
+            raise SiriusXMError("No Xtra channel is playing.")
+        with self.xtra_lock:
+            for i in range(len(state["tracks"])):
+                self.xtra_track(state, i)
+            tracks = [t["lines"] for t in state["tracks"]]
+        return sxm_joined(tracks, state["target"])
+
+    def xtra_heard(self, i):
+        """mpv asked for a piece of track i: when that is the last track
+        known, ask SiriusXM for the next ones (in the background)."""
+        state = self.xtra_state
+        if state is None:
+            return
+        with self.xtra_lock:
+            state["playing"] = max(state["playing"], i)
+            if (state["fetching"] or not state["token"]
+                    or state["playing"] < len(state["tracks"]) - 1):
+                return
+            state["fetching"] = True
+
+        def more():
+            try:
+                tracks, token = SiriusXM().xtra(state["channel"], state["token"])
+                with self.xtra_lock:
+                    # Asked for early (mpv looks ahead before it plays),
+                    # SiriusXM can hand out tracks it gave already.
+                    known = {t["id"] for t in state["tracks"]}
+                    state["tracks"].extend(dict(t, lines=None) for t in tracks
+                                           if t["id"] not in known)
+                    state["token"] = token
+            except (SiriusXMError, urllib.error.URLError, OSError, ValueError):
+                pass        # tried again at mpv's next piece
+            finally:
+                state["fetching"] = False
+        threading.Thread(target=more, daemon=True).start()
 
     def answer(self, req):
         path, _, query = req.path.partition("?")
@@ -6287,10 +6438,16 @@ class SiriusXMRelay:
                 if key_id not in self.keys:
                     self.keys[key_id] = SiriusXM().key(key_id)
                 body, kind = self.keys[key_id], "application/octet-stream"
+            elif what == "xtra.m3u8":
+                body = self.xtra_playlist().encode()
+                kind = "application/vnd.apple.mpegurl"
             elif what == "piece":
-                url = urllib.parse.parse_qs(query).get("u", [""])[0]
+                asked = urllib.parse.parse_qs(query)
+                url = asked.get("u", [""])[0]
                 body, _ = self.fetch(url)
                 kind = "application/octet-stream"
+                if asked.get("t", [""])[0].isdigit():
+                    self.xtra_heard(int(asked["t"][0]))
             else:
                 req.send_error(404)
                 return
