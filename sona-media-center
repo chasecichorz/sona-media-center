@@ -6238,24 +6238,38 @@ SXM_TRACK_HEADINGS = ("#EXTM3U", "#EXT-X-VERSION", "#EXT-X-TARGETDURATION",
                       "#EXT-X-ENDLIST", "#EXT-X-INDEPENDENT-SEGMENTS", "#EXT-X-START")
 
 
-def sxm_joined(tracks, target):
-    """One playlist of Xtra tracks, each [lines] or None (not fetched, or
-    gone wrong; left out), one after another. It has no end, so mpv waits
-    for more and plays them as they are added; it says to start at its
-    beginning, as mpv would otherwise start near the end of a playlist
-    that has none."""
+# How many pieces of an Xtra channel are shown beyond the furthest one the
+# player has asked for (about a minute).
+SXM_AHEAD = 6
+
+
+def sxm_pieces(tracks):
+    """The pieces of Xtra tracks, each [lines] or None (not fetched, or gone
+    wrong; left out), one after another: a list of the lines that go with
+    each piece, the piece's address last. A track after the first begins
+    with a discontinuity: each is a file of its own, with its own key."""
+    pieces = []
+    for n, lines in enumerate(t for t in tracks if t):
+        tags = ["#EXT-X-DISCONTINUITY"] if n else []
+        for line in lines:
+            tags.append(line)
+            if not line.startswith("#"):
+                pieces.append(tags)
+                tags = []
+    return pieces
+
+
+def sxm_joined(pieces, target, shown):
+    """One playlist of the first shown pieces. It has no end, so the player
+    waits for more and plays them as they are added. Players start a
+    playlist with no end a few pieces before its end (VLC does whatever
+    it says; mpv only when it doesn't say where), so it grows as it is
+    played, like a live channel, and starts at the beginning in both."""
     out = ["#EXTM3U", "#EXT-X-VERSION:3", f"#EXT-X-TARGETDURATION:{int(target)}",
            "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-PLAYLIST-TYPE:EVENT",
            "#EXT-X-START:TIME-OFFSET=0"]
-    first = True
-    for lines in tracks:
-        if not lines:
-            continue
-        if not first:
-            # Each track is a file of its own, with its own key.
-            out.append("#EXT-X-DISCONTINUITY")
-        first = False
-        out.extend(lines)
+    for piece in pieces[:max(int(shown), 0)]:
+        out.extend(piece)
     return "\n".join(out) + "\n"
 
 
@@ -6338,7 +6352,7 @@ class SiriusXMRelay:
 
     def tune_xtra(self, ident, channel):
         tracks, token = SiriusXM().xtra(channel)
-        state = {"channel": channel, "token": token, "playing": 0, "fetching": False,
+        state = {"channel": channel, "token": token, "heard": -1, "fetching": False,
                  "tracks": [dict(t, lines=None) for t in tracks], "target": 10}
         with self.xtra_lock:
             self.xtra_state = state
@@ -6369,9 +6383,11 @@ class SiriusXMRelay:
             m = re.search(r"#EXT-X-TARGETDURATION:(\d+)", text)
             if m:
                 state["target"] = max(state["target"], int(m.group(1)))
+            count = iter(range(1_000_000))
             body = sxm_rewrite(
                 text, where,
-                lambda u: f"{self.base}/piece?t={i}&u={urllib.parse.quote(u, safe='')}",
+                lambda u: (f"{self.base}/piece?t={i}&k={next(count)}"
+                           f"&u={urllib.parse.quote(u, safe='')}"),
                 lambda k: f"{self.base}/key/{k}")
             track["lines"] = [line for line in body.splitlines()
                               if line and not line.startswith(SXM_TRACK_HEADINGS)]
@@ -6385,19 +6401,38 @@ class SiriusXMRelay:
         with self.xtra_lock:
             for i in range(len(state["tracks"])):
                 self.xtra_track(state, i)
-            tracks = [t["lines"] for t in state["tracks"]]
-        return sxm_joined(tracks, state["target"])
+            pieces = sxm_pieces([t["lines"] for t in state["tracks"]])
+            # Three to begin with: players start three pieces before the end.
+            shown = 3 if state["heard"] < 0 else state["heard"] + 1 + SXM_AHEAD
+        self.xtra_more(len(pieces), shown)
+        return sxm_joined(pieces, state["target"], shown)
 
-    def xtra_heard(self, i):
-        """mpv asked for a piece of track i: when that is the last track
-        known, ask SiriusXM for the next ones (in the background)."""
+    def xtra_heard(self, track, k):
+        """The player asked for piece k of track number track: how far it
+        has got, so the playlist shows a little more, and the next tracks
+        are asked for before it runs out."""
+        state = self.xtra_state
+        if state is None or track >= len(state["tracks"]):
+            return
+        with self.xtra_lock:
+            before = sum(sum(1 for line in t["lines"] or [] if not line.startswith("#"))
+                         for t in state["tracks"][:track])
+            state["heard"] = max(state["heard"], before + k)
+            total = sum(sum(1 for line in t["lines"] or [] if not line.startswith("#"))
+                        for t in state["tracks"])
+        self.xtra_more(total, state["heard"] + 1 + SXM_AHEAD)
+
+    def xtra_more(self, total, shown):
+        """When what is shown reaches the end of the tracks known, ask
+        SiriusXM for the next ones (in the background)."""
         state = self.xtra_state
         if state is None:
             return
         with self.xtra_lock:
-            state["playing"] = max(state["playing"], i)
-            if (state["fetching"] or not state["token"]
-                    or state["playing"] < len(state["tracks"]) - 1):
+            # Tracks fetched but not looked at yet count as plenty: they
+            # are counted when the player next asks for the playlist.
+            if (state["fetching"] or not state["token"] or shown < total
+                    or any(t["lines"] is None for t in state["tracks"])):
                 return
             state["fetching"] = True
 
@@ -6446,8 +6481,8 @@ class SiriusXMRelay:
                 url = asked.get("u", [""])[0]
                 body, _ = self.fetch(url)
                 kind = "application/octet-stream"
-                if asked.get("t", [""])[0].isdigit():
-                    self.xtra_heard(int(asked["t"][0]))
+                if asked.get("t", [""])[0].isdigit() and asked.get("k", [""])[0].isdigit():
+                    self.xtra_heard(int(asked["t"][0]), int(asked["k"][0]))
             else:
                 req.send_error(404)
                 return
