@@ -383,7 +383,8 @@ Apple Music:
   Center's own, which opens the first time; Control+P, Control+N,
   Control+B, Alt+Right and Left, Control+Up and Down and Control+I work
   as for everything else. Press Sign in to Apple Music once, and sign in
-  with your Apple ID in the window that opens, to hear whole songs;
+  with your Apple ID in Apple's sign-in box in the Apple Music window,
+  to hear whole songs;
   without it Apple plays 30 seconds of each. Show the Apple Music window
   brings that window forward. Play preview plays the 30 seconds straight
   away, without Apple's player. Play next (Control+Shift+N) puts the
@@ -7123,6 +7124,21 @@ APPLE_MIX_JS = """(fade => {
   return 'ok';
 })""".replace("%CUT%", str(APPLE_MIX_CUT))
 
+# Signing in. Apple's web player signs in with its own Sign In button,
+# which opens Apple's sign-in box inside the page. MusicKit's authorize()
+# opens a different, older sign-in window: it takes the Apple ID and
+# password, but music.apple.com then throws the sign in away, so you stay
+# signed out (seen December 2026). So the page's own button is pressed;
+# authorize() is only for a page that has no such button.
+APPLE_SIGN_IN_JS = """(() => {
+  const named = b => (b.getAttribute('aria-label') || b.innerText || '').trim();
+  const b = document.querySelector('[data-testid="sign-in-button"]')
+    || [...document.querySelectorAll('button')].find(x => /^sign in$/i.test(named(x)));
+  if (b) { b.click(); return 'box'; }
+  MusicKit.getInstance().authorize();
+  return 'window';
+})()"""
+
 # The Apple player's volume, changed by step (a fraction). During a smooth
 # ending the fade owns the volume, so the change goes to the volume the
 # next song gets.
@@ -7457,7 +7473,10 @@ class AppleWeb:
         self.send(apple_queue_js(ids, where), "Apple Music wouldn't add that.", stops=False)
 
     def sign_in(self):
-        self.send("MusicKit.getInstance().authorize().then(() => 'ok')")
+        """Open Apple's sign-in box, with the Apple Music window in front
+        so it can be filled in."""
+        self.send(APPLE_SIGN_IN_JS, "Apple's sign-in box didn't open.", stops=False)
+        self.show()
 
     def show(self):
         """Bring the Apple Music window to the front."""
@@ -14546,8 +14565,9 @@ def run_gui():
             if lib.ready and lib.signed_in:
                 self.say("You are signed in to Apple Music already.")
                 return
-            self.say("Apple's sign-in window is opening in Firefox. Sign in there with "
-                     "your Apple ID. You are told here when you are signed in."
+            self.say("Apple's sign-in box is opening in the Apple Music window, in Firefox. "
+                     "Sign in there with your Apple ID. You are told here when you are "
+                     "signed in."
                      + ("" if lib.ready else " Apple Music is loading first."))
             if lib.ready:
                 lib.sign_in()
