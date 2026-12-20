@@ -73,7 +73,9 @@ Pandora, YouTube, Google or Apple.
 - Spotify (Alt+Q), with your own Spotify Premium account, through
   go-librespot, which runs only while Sona Media Center is open and
   listens on 127.0.0.1 only. Sign in once; search, or open your
-  playlists, liked songs, albums and followed artists. The sign in is
+  playlists, liked songs, albums and followed artists. "Sort your
+  playlists, albums and artists" lists them in Spotify's order or A to
+  Z, and is remembered. The sign in is
   kept in ~/.config/sona-media-center/spotify, readable only by you;
   Sign out of Spotify removes it. Songs play at 320 kilobits a second,
   the best Spotify gives players other than its own apps; Control+I says
