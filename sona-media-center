@@ -4586,6 +4586,21 @@ SPOTIFY_WEB = (os.environ.get("SONA_MEDIA_SPOTIFY_WEB") or "https://api.spotify.
 SPOTIFY_LIKED = "spotify:collection:tracks"
 SPOTIFY_KINDS = [("all", "Everything"), ("track", "Songs"), ("album", "Albums"),
                  ("artist", "Artists"), ("playlist", "Playlists")]
+# How your playlists, albums and artists are listed (the Spotify tab's
+# Sort choice, kept in settings.json as spotify_sort).
+SPOTIFY_SORTS = [("spotify", "Spotify's order"), ("az", "A to Z")]
+SPOTIFY_LIBRARY_TITLES = ("Your playlists", "Your albums", "Artists you follow")
+
+
+def spotify_sort_items(title, items, order):
+    """A list of the Spotify tab as it is shown: your playlists, albums and
+    artists (title) A to Z when order is "az", by name, "Track 2" before
+    "Track 10" and without minding capitals; any other list as it came."""
+    if title not in SPOTIFY_LIBRARY_TITLES or order != "az":
+        return items
+    return sorted(items, key=lambda i: natural(str(i.get("name") or "")))
+
+
 SPOTIFY_PAGE = 10        # Spotify gives search results ten at a time
 SPOTIFY_MOST = 30        # search results of one kind
 SPOTIFY_TOKEN_KEEP = 30 * 60   # its tokens last an hour; a fresh one well before
@@ -9073,6 +9088,21 @@ def run_gui():
                 ("Liked songs", self.spotify_liked),
                 ("Your albums", lambda: self.spotify_library("album")),
                 ("Artists you follow", lambda: self.spotify_library("artist"))])
+            box = Gtk.Box(spacing=6)
+            lab = Gtk.Label(label="Sort your playlists, albums and artists:")
+            self.sp_sort = Gtk.ComboBoxText()
+            for _key, text in SPOTIFY_SORTS:
+                self.sp_sort.append_text(text)
+            keys = [k for k, _text in SPOTIFY_SORTS]
+            saved = self.prefs.get("spotify_sort")
+            self.sp_sort.set_active(keys.index(saved) if saved in keys else 0)
+            self.name_combo(self.sp_sort, "Sort your playlists, albums and artists")
+            lab.set_mnemonic_widget(self.sp_sort)
+            box.pack_start(lab, False, False, 6)
+            box.pack_start(self.sp_sort, False, False, 0)
+            page.pack_start(box, False, False, 0)
+            self.sp_sort_box = box
+            self.sp_sort.connect("changed", lambda w: self.spotify_sort_changed())
             self.sp_list = self.make_list("Spotify", "Search Spotify, or choose Your "
                                           "playlists, Liked songs or Your albums.",
                                           self.on_spotify_key)
@@ -9087,7 +9117,8 @@ def run_gui():
             page.pack_start(self.sp_out, False, False, 0)
             self.add_tab(page, "Spotify (_Q)",
                          [self.sp_signin_btn, self.sp_url, self.sp_code] + self.sp_code_btns
-                         + [self.sp_find, self.sp_kind] + self.sp_lib_btns + [self.sp_list]
+                         + [self.sp_find, self.sp_kind] + self.sp_lib_btns
+                         + [self.sp_sort, self.sp_list]
                          + self.sp_btns + [self.sp_out], "spotify")
             page.search_widget = self.sp_find
             page.on_show = self.spotify_shown
@@ -9100,7 +9131,7 @@ def run_gui():
 
         def spotify_parts(self):
             return ([self.sp_signin_btn, self.sp_code_box, self.sp_find.get_parent(),
-                     self.sp_kind_box, self.sp_frame, self.sp_out]
+                     self.sp_kind_box, self.sp_sort_box, self.sp_frame, self.sp_out]
                     + self.sp_code_btns + self.sp_lib_btns + self.sp_btns)
 
         def spotify_layout(self):
@@ -9129,7 +9160,8 @@ def run_gui():
                         "phone or another computer. If Spotify asks for a code, it is in "
                         "the Code box." if code else "Asking Spotify for a sign-in address.")
             else:
-                for w in [self.sp_find.get_parent(), self.sp_kind_box, self.sp_frame,
+                for w in [self.sp_find.get_parent(), self.sp_kind_box, self.sp_sort_box,
+                          self.sp_frame,
                           self.sp_out] + self.sp_lib_btns + self.sp_btns:
                     show[w] = True
                 text = ("Signed in to Spotify. Type what to look for and press Enter, or "
@@ -9349,7 +9381,8 @@ def run_gui():
                 if error is not None:
                     # Back to the list there was, on the row that was chosen.
                     if shown:
-                        self.fill(self.sp_list, shown[1], shown[2])
+                        self.fill(self.sp_list, self.spotify_sorted(shown[0], shown[1]),
+                                  shown[2])
                         if 0 < keep < len(shown[1]):
                             self.sp_list.select_row(self.sp_list.get_row_at_index(keep))
                     else:
@@ -9371,7 +9404,7 @@ def run_gui():
             self.sp_frame.set_label(title)
             self.sp_list.get_accessible().set_name(title)
             self.sp_list.want_focus = speak
-            self.fill(self.sp_list, items, empty)
+            self.fill(self.sp_list, self.spotify_sorted(title, items), empty)
             if speak:
                 if not items:
                     self.say(empty)
@@ -9379,6 +9412,23 @@ def run_gui():
                     self.say(f"{len(items)} found.")
                 else:
                     self.say(f"{title}, {len(items)} item{'s' * (len(items) != 1)}.")
+
+        def spotify_sorted(self, title, items):
+            """Your playlists, albums and artists A to Z when that is the
+            Sort choice; every other list (songs in a playlist, search
+            results) in its own order."""
+            return spotify_sort_items(title, items, self.prefs.get("spotify_sort"))
+
+        def spotify_sort_changed(self):
+            key = SPOTIFY_SORTS[max(0, self.sp_sort.get_active())][0]
+            if self.prefs.get("spotify_sort") == key:
+                return
+            self.prefs["spotify_sort"] = key
+            save_json(PREFS, self.prefs)
+            # The list on show now is sorted again at once, if it is one of them.
+            if self.sp_trail and self.sp_trail[-1][0] in SPOTIFY_LIBRARY_TITLES \
+                    and self.sp_wanted is None:
+                self.spotify_show()
 
         def spotify_search(self):
             words = self.sp_find.get_text().strip()
