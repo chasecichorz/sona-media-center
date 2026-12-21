@@ -345,10 +345,13 @@ Spotify (Alt+Q):
   Control+P, Control+S, Control+N, Control+B, the volume, Control+I,
   Alt+Right and Alt+Left and the sleep timer work as for everything
   else. Sign out of Spotify removes the sign in from this computer.
-  Spotify plays at 320 kilobits a second, the best it lets players
-  other than its own apps have; Control+I says the quality of the song
-  playing. Spotify's lossless sound can't be had here: Spotify locks it
-  in a way other players are not allowed to unlock.
+  Sound quality chooses how good Spotify's songs sound: Automatic, Low,
+  Normal, High, Very high (the default, 320 kilobits a second) or
+  Lossless (CD quality or better, for Premium accounts where Spotify has
+  it). Lossless, and Low and Normal exactly, need Spotify's own app, which
+  plays out of sight when Spotify refuses Sona Media Center's own player;
+  that player stays at 320 at most. Changing it starts with the next song.
+  Control+I says the quality of the song playing.
 
 A station that stops after playing for a while is connected again by
 itself (up to three times in five minutes), and an episode or a video
@@ -4607,6 +4610,59 @@ SPOTIFY_TOKEN_KEEP = 30 * 60   # its tokens last an hour; a fresh one well befor
 SPOTIFY_LIST_WAIT = 30   # seconds to wait for the names in an album or playlist
 SPOTIFY_START_WAIT = 25  # seconds for a song to start before saying it didn't
 SPOTIFY_BITRATE = 320    # kilobits a second: the best go-librespot may ask for
+# The Spotify tab's Sound quality choice (settings.json: spotify_quality):
+# its name, its words, the number Spotify's own app keeps for it in its
+# prefs file (audio.play_bitrate_enumeration, found by choosing each in
+# the app, December 21, 2026: 0 Automatic and up from there), and what
+# go-librespot is asked for (it has 96, 160 and 320 only).
+SPOTIFY_QUALITIES = [
+    ("automatic", "Automatic, as Spotify chooses", 0, 320),
+    ("low", "Low, 24 kilobits a second", 1, 96),
+    ("normal", "Normal, 96 kilobits a second", 2, 96),
+    ("high", "High, 160 kilobits a second", 3, 160),
+    ("very_high", "Very high, 320 kilobits a second", 4, 320),
+    ("lossless", "Lossless, CD quality or better", 5, 320),
+]
+SPOTIFY_QUALITY_DEFAULT = "very_high"
+SPOTIFY_APP_QUALITY_KEYS = ("audio.play_bitrate_enumeration",
+                            "audio.play_bitrate_non_metered_enumeration")
+
+
+def spotify_quality_choice():
+    """The Sound quality chosen on the Spotify tab: one of SPOTIFY_QUALITIES."""
+    key = load_json(PREFS, {}).get("spotify_quality")
+    return next((q for q in SPOTIFY_QUALITIES if q[0] == key),
+                next(q for q in SPOTIFY_QUALITIES if q[0] == SPOTIFY_QUALITY_DEFAULT))
+
+
+def spotify_app_set_quality(number):
+    """Write the quality into Spotify's own app's settings: each signed-in
+    account's prefs file, where the app keeps it. Only while the app is not
+    running: it writes its own settings back when it ends. Returns how many
+    files were written."""
+    users = os.path.join(SPOTIFY_APP_DIR, "spotify", "Users")
+    try:
+        names = sorted(os.listdir(users))
+    except OSError:
+        return 0
+    done = 0
+    for name in names:
+        path = os.path.join(users, name, "prefs")
+        try:
+            with open(path, errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        lines = [ln for ln in lines if ln.split("=", 1)[0] not in SPOTIFY_APP_QUALITY_KEYS]
+        lines += [f"{k}={number}" for k in SPOTIFY_APP_QUALITY_KEYS]
+        try:
+            with open(path + ".new", "w") as f:
+                f.write("\n".join(lines) + "\n")
+            os.replace(path + ".new", path)
+            done += 1
+        except OSError:
+            pass
+    return done
 # What go-librespot says a song is coded as, in words.
 SPOTIFY_CODECS = {"vorbis": "Ogg Vorbis", "mp3": "MP3", "aac": "AAC", "flac": "FLAC, lossless"}
 SPOTIFY_NO_PREMIUM = (
@@ -4659,7 +4715,7 @@ def spotify_config(port, device):
             # has no such copy, go-librespot takes the nearest one by
             # itself. Lossless (FLAC) is not offered: Spotify locks it
             # with a protection that open players are not allowed to undo.
-            f"bitrate: {SPOTIFY_BITRATE}\n"
+            f"bitrate: {spotify_quality_choice()[3]}\n"
             "credentials:\n"
             "  type: device_auth\n"
             "server:\n"
@@ -4948,6 +5004,8 @@ class SpotifyApp:
         env.update(DISPLAY=self.display, NO_AT_BRIDGE="1", XDG_CONFIG_HOME=SPOTIFY_APP_DIR,
                    XDG_DATA_DIRS=os.path.join(SPOTIFY_APP_DIR, "share") + ":"
                    + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"))
+        # The Sound quality chosen on the Spotify tab, each time it starts.
+        spotify_app_set_quality(spotify_quality_choice()[2])
         log = os.open(os.path.join(SPOTIFY_APP_DIR, "spotify.log"),
                       os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
@@ -9103,6 +9161,19 @@ def run_gui():
             page.pack_start(box, False, False, 0)
             self.sp_sort_box = box
             self.sp_sort.connect("changed", lambda w: self.spotify_sort_changed())
+            box = Gtk.Box(spacing=6)
+            lab = Gtk.Label(label="Sound quality:")
+            self.sp_quality = Gtk.ComboBoxText()
+            for _key, text, _number, _bitrate in SPOTIFY_QUALITIES:
+                self.sp_quality.append_text(text)
+            self.sp_quality.set_active(SPOTIFY_QUALITIES.index(spotify_quality_choice()))
+            self.name_combo(self.sp_quality, "Sound quality")
+            lab.set_mnemonic_widget(self.sp_quality)
+            box.pack_start(lab, False, False, 6)
+            box.pack_start(self.sp_quality, False, False, 0)
+            page.pack_start(box, False, False, 0)
+            self.sp_quality_box = box
+            self.sp_quality.connect("changed", lambda w: self.spotify_quality_changed())
             self.sp_list = self.make_list("Spotify", "Search Spotify, or choose Your "
                                           "playlists, Liked songs or Your albums.",
                                           self.on_spotify_key)
@@ -9118,7 +9189,7 @@ def run_gui():
             self.add_tab(page, "Spotify (_Q)",
                          [self.sp_signin_btn, self.sp_url, self.sp_code] + self.sp_code_btns
                          + [self.sp_find, self.sp_kind] + self.sp_lib_btns
-                         + [self.sp_sort, self.sp_list]
+                         + [self.sp_sort, self.sp_quality, self.sp_list]
                          + self.sp_btns + [self.sp_out], "spotify")
             page.search_widget = self.sp_find
             page.on_show = self.spotify_shown
@@ -9131,7 +9202,8 @@ def run_gui():
 
         def spotify_parts(self):
             return ([self.sp_signin_btn, self.sp_code_box, self.sp_find.get_parent(),
-                     self.sp_kind_box, self.sp_sort_box, self.sp_frame, self.sp_out]
+                     self.sp_kind_box, self.sp_sort_box, self.sp_quality_box, self.sp_frame,
+                     self.sp_out]
                     + self.sp_code_btns + self.sp_lib_btns + self.sp_btns)
 
         def spotify_layout(self):
@@ -9161,7 +9233,7 @@ def run_gui():
                         "the Code box." if code else "Asking Spotify for a sign-in address.")
             else:
                 for w in [self.sp_find.get_parent(), self.sp_kind_box, self.sp_sort_box,
-                          self.sp_frame,
+                          self.sp_quality_box, self.sp_frame,
                           self.sp_out] + self.sp_lib_btns + self.sp_btns:
                     show[w] = True
                 text = ("Signed in to Spotify. Type what to look for and press Enter, or "
@@ -9169,9 +9241,9 @@ def run_gui():
                         "follow. Enter on a song plays it and the songs after it; Enter "
                         "on an album, an artist or a playlist opens it, and Backspace "
                         "goes back. Play all of it plays the selected album or playlist "
-                        "from the start. Songs play at 320 kilobits a second, the best "
-                        "Spotify gives players other than its own apps; Control+I says "
-                        "the quality of the one playing.")
+                        "from the start. Sound quality chooses how good the songs "
+                        "sound, up to Lossless; Control+I says the quality of the one "
+                        "playing.")
                 if self.spotify is not None and not self.spotify.ready:
                     text += " Connecting to Spotify."
             for w, visible in show.items():
@@ -9418,6 +9490,23 @@ def run_gui():
             Sort choice; every other list (songs in a playlist, search
             results) in its own order."""
             return spotify_sort_items(title, items, self.prefs.get("spotify_sort"))
+
+        def spotify_quality_changed(self):
+            key, text, _number, _bitrate = SPOTIFY_QUALITIES[max(0, self.sp_quality.get_active())]
+            if self.prefs.get("spotify_quality", SPOTIFY_QUALITY_DEFAULT) == key:
+                return
+            self.prefs["spotify_quality"] = key
+            save_json(PREFS, self.prefs)
+            words = text.split(",")[0]
+            lib = self.spotify
+            if lib is not None and getattr(lib, "app", None) is not None:
+                # Spotify's app reads its quality when it starts, and writes
+                # its own back when it ends: it is closed now, and starts
+                # again with the new one at the next song.
+                threading.Thread(target=lib.app_quit, daemon=True).start()
+                self.say(f"Sound quality {words}. It starts with the next song you play.")
+            else:
+                self.say(f"Sound quality {words}.")
 
         def spotify_sort_changed(self):
             key = SPOTIFY_SORTS[max(0, self.sp_sort.get_active())][0]
