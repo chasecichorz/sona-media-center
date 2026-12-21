@@ -77,10 +77,12 @@ Pandora, YouTube, Google or Apple.
   playlists, albums and artists" lists them in Spotify's order or A to
   Z, and is remembered. The sign in is
   kept in ~/.config/sona-media-center/spotify, readable only by you;
-  Sign out of Spotify removes it. Songs play at 320 kilobits a second,
-  the best Spotify gives players other than its own apps; Control+I says
-  the quality. Spotify's lossless (FLAC) sound is not possible: Spotify
-  locks it with a protection (its "PlayPlay" keys) that go-librespot is
+  Sign out of Spotify removes it. Sound quality chooses Automatic, Low,
+  Normal, High, Very high (320 kilobits a second, the default) or
+  Lossless; Control+I says the quality. Lossless needs Spotify's own app
+  (below): Media Center writes the choice into its settings each time it
+  starts, and go-librespot stays at 320 at most. Through go-librespot, Spotify's lossless sound
+  is not possible: Spotify locks it with a protection (its "PlayPlay" keys) that go-librespot is
   not allowed to undo. Searching goes through go-librespot too (0.10.8
   or newer, built by Sona until NixOS has it), the way Spotify's own
   apps search, not through Spotify's public Web API, which turns shared
