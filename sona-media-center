@@ -1042,10 +1042,107 @@ def sound_outputs():
         out = subprocess.run(["pactl", "-f", "json", "list", "sinks"], capture_output=True,
                              text=True, timeout=5).stdout
         found = [(s["name"], s.get("description") or s["name"])
-                 for s in json.loads(out) if isinstance(s, dict) and s.get("name")]
+                 for s in json.loads(out) if isinstance(s, dict) and s.get("name")
+                 and s["name"] != OneStream.SINK]
     except (OSError, ValueError, subprocess.TimeoutExpired, TypeError, KeyError):
         found = []
     return found
+
+
+class OneStream:
+    """All of Sona Media Center's sound as one PipeWire stream.
+
+    Each song, station or podcast is played by a new mpv (and CDs by VLC,
+    Pandora by pianobar, Spotify by go-librespot), and each was a new
+    stream: a Virtual Cable, or a program set to record it, had to be
+    moved to every new one, and lost it at the next song. So while the
+    window is open, pw-loopback makes an output of its own,
+    "Sona Media Center" (SINK), that every player plays into, and plays
+    what comes in as one stream that stays the whole time
+    ("Sona Media Center", node STREAM). Move that stream to a cable once,
+    and PipeWire keeps it there.
+
+    Sound Output (Now Playing menu) chooses where that one stream goes.
+    Where pw-loopback isn't there or doesn't start (a sound system that
+    isn't PipeWire), nothing changes: the players play where they did.
+    SONA_MEDIA_ONE_STREAM=0 turns it off."""
+
+    SINK = "sona-media-center"
+    STREAM = "sona-media-center.playback"
+
+    def __init__(self):
+        self.proc = None
+        self.target = None
+        self.ready = False
+
+    def start(self, target=None):
+        """Make the output, its stream going to target (a sink's name), or
+        to wherever PipeWire sends it (the usual output, or the cable it
+        was moved to) when None. Waits a moment at most (until the sound
+        system lists it); ready says whether the players can use it."""
+        self.stop()
+        self.target = target
+        if os.environ.get("SONA_MEDIA_ONE_STREAM") == "0" or not shutil.which("pw-loopback"):
+            return
+        sink = (f'media.class=Audio/Sink node.name={self.SINK} '
+                'node.description="Sona Media Center" audio.position=[ FL FR ]')
+        stream = (f'node.name={self.STREAM} node.description="Sona Media Center" '
+                  'media.name="Sona Media Center" application.name="Sona Media Center" '
+                  'media.role=Music audio.position=[ FL FR ]')
+        if target and re.fullmatch(r"[A-Za-z0-9_.:@-]+", target):
+            stream += f" target.object={target}"
+
+        def die_with_parent():
+            # If the window is killed, its output goes with it.
+            try:
+                import ctypes
+                ctypes.CDLL(None).prctl(1, signal.SIGTERM)    # PR_SET_PDEATHSIG
+            except (OSError, AttributeError):
+                pass
+
+        try:
+            self.proc = subprocess.Popen(
+                ["pw-loopback", "-n", "sona-media-center", "--channels", "2",
+                 "--capture-props", "{ " + sink + " }", "--playback-props", "{ " + stream + " }"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, preexec_fn=die_with_parent)
+        except OSError:
+            self.proc = None
+            return
+        for _ in range(30):
+            if self.proc.poll() is not None:
+                self.proc = None
+                return
+            if self.listed():
+                self.ready = True
+                return
+            time.sleep(0.1)
+
+    def listed(self):
+        try:
+            out = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True,
+                                 text=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return any(line.split("\t")[1:2] == [self.SINK] for line in out.splitlines())
+
+    def active(self):
+        """Whether the players should play into it now."""
+        if self.proc is not None and self.proc.poll() is not None:
+            self.proc = None
+            self.ready = False
+        return self.ready
+
+    def stop(self):
+        self.ready = False
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc = None
 
 
 # The keyboard's music keys (Play, Pause, Next, Previous) reach a program
@@ -8316,6 +8413,10 @@ def run_gui():
             self.connect("key-press-event", self.on_window_key)
             self.connect("destroy", self.on_destroy)
             self.music_keys_start()
+            # All its sound as one stream (OneStream), going where Sound
+            # Output says.
+            self.one_stream = OneStream()
+            self.one_stream.start(self.chosen_output())
             self.use_output()
             self.refresh_favorites()
             # Filled now, like Favorites: the page itself only does its
@@ -12415,10 +12516,26 @@ def run_gui():
             extra = []
             if self.prefs.get("level"):
                 extra.append(f"--af={LEVEL_FILTER}")
-            output = self.prefs.get("output")
-            if output and any(name == output for name, _ in sound_outputs()):
+            output = self.player_output()
+            if output:
                 extra.append(f"--audio-device=pulse/{output}")
             return tuple(extra)
+
+        def chosen_output(self):
+            """The output Sound Output names, if it is there now; None for
+            the computer's usual one."""
+            output = self.prefs.get("output")
+            if output and any(name == output for name, _ in sound_outputs()):
+                return output
+            return None
+
+        def player_output(self):
+            """Where the players play: into Sona Media Center's own output
+            while it is there (OneStream), else where Sound Output says."""
+            one = getattr(self, "one_stream", None)
+            if one is not None and one.active():
+                return OneStream.SINK
+            return self.chosen_output()
 
         def on_level(self, item):
             on = item.get_active()
@@ -12465,10 +12582,18 @@ def run_gui():
                 return
             self.prefs["output"] = chosen
             save_json(PREFS, self.prefs)
+            one = getattr(self, "one_stream", None)
+            if one is not None and one.active():
+                # The players stay on Sona Media Center's own output; its one
+                # stream is made again, going to the new place.
+                one.start(self.chosen_output())
             self.use_output()
-            if isinstance(self.player, Mpv):
+            if one is not None and one.active():
+                where = "now"
+            elif isinstance(self.player, Mpv):
+                output = self.player_output()
                 self.player.send("set_property", "audio-device",
-                                 f"pulse/{chosen}" if chosen else "auto")
+                                 f"pulse/{output}" if output else "auto")
                 where = "now"
             else:
                 where = "from the next thing you play"
@@ -12478,8 +12603,8 @@ def run_gui():
         def use_output(self):
             """Tell the players that aren't mpv (VLC, Pandora's) where to
             play: they read it from their surroundings when they start."""
-            output = self.prefs.get("output")
-            if output and any(name == output for name, _ in sound_outputs()):
+            output = self.player_output()
+            if output:
                 os.environ["PULSE_SINK"] = output
             else:
                 os.environ.pop("PULSE_SINK", None)
@@ -16400,6 +16525,8 @@ def run_gui():
                 self.ttbot.stop(now=True)
                 self.ttbot = None
             self.player = self.pandora = self.spotify = self.apple = None
+            if getattr(self, "one_stream", None) is not None:
+                self.one_stream.stop()
             Gtk.main_quit()
 
     tidy_temp()
