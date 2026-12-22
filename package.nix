@@ -2,10 +2,12 @@
 # podcasts and music; VLC plays audio CDs, and anything mpv can't;
 # pianobar plays Pandora; cdparanoia and ffmpeg rip CDs; yt-dlp finds and
 # downloads YouTube; go-librespot plays Spotify (or steers Spotify's own app,
-# on an Xvfb display nobody sees, clicked with xdotool); spd-say speaks.
+# on an Xvfb display nobody sees, clicked with xdotool); spd-say speaks;
+# pw-loopback (pipewire) makes its one sound stream, and pactl looks at
+# the outputs (pulseaudio's, suffixed: the computer's own comes first).
 { lib, stdenv, fetchFromGitHub, python3, gtk3, gobject-introspection, wrapGAppsHook3
 , mpv, vlc, pianobar, cdparanoia, ffmpeg-headless, yt-dlp, util-linux, speechd
-, go-librespot, xvfb, xdotool }:
+, go-librespot, xvfb, xdotool, pipewire, pulseaudio }:
 
 let
   # Spotify search needs go-librespot 0.10.8 or newer (its own /search,
@@ -54,7 +56,7 @@ stdenv.mkDerivation {
     # spd-say in it.
     wrapProgram $out/bin/sona-media-center "''${gappsWrapperArgs[@]}" \
       --prefix PATH : ${lib.makeBinPath [ mpv vlc pianobar cdparanoia ffmpeg-headless yt-dlp go-librespot' xvfb xdotool ]} \
-      --suffix PATH : ${lib.makeBinPath [ util-linux speechd ]} \
+      --suffix PATH : ${lib.makeBinPath [ util-linux speechd pipewire pulseaudio ]} \
       --set SONA_MEDIA_EVENT_HELPER $out/bin/sona-media-center-pandora-event
     # Sona Radio's command, for anyone (or any keyboard shortcut) still
     # using the old name.

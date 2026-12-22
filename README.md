@@ -55,6 +55,14 @@ Pandora, YouTube, Google or Apple.
 - Continue Listening (Alt+U): what you started and have not finished.
 - Bookmarks (Control+M, Control+G), the keyboard's music keys, Even Out
   Loud and Quiet, and Sound Output (Now Playing menu).
+- One sound stream: whatever plays (radio, songs, podcasts, CDs,
+  Pandora, Spotify), all of it reaches the sound system as one stream
+  called "Sona Media Center", which stays while the window is open. In
+  Virtual Cables (or pavucontrol), move that stream to a cable once, and
+  it stays there, for every song and the next time too. Sound Output
+  chooses where it goes. Every player plays into an output of the same
+  name, made with pw-loopback (PipeWire); without PipeWire the players
+  play as before. SONA_MEDIA_ONE_STREAM=0 turns it off.
 - Described Movies: films and television with audio description, from
   Audio Vault (audiovault.net): the sound with the description in it,
   no picture. Search by title, download a film or a season, and play
